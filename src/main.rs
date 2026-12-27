@@ -1,516 +1,262 @@
-mod page;
+// Noir: our UI, Servo loads the websites.
+use std::{cell::{Cell, RefCell}, rc::Rc};
+use euclid::{default::{Point2D, Rect, Size2D}, Scale};
+use servo::*;
+use url::Url;
+use winit::{application::ApplicationHandler, dpi::PhysicalSize, event::{ElementState, MouseScrollDelta, WindowEvent},
+    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
+    raw_window_handle::{HasDisplayHandle, HasWindowHandle}, window::Window};
 
-use eframe::egui::{self, Color32, RichText};
-use page::{load_page, to_url, Block, Page, Run, ENGINES};
-use std::sync::mpsc::{channel, Receiver, Sender};
+const HOME: &str = "data:text/html,<body style='background:%23000;color:%23eee;font:20px sans-serif;text-align:center;padding-top:30vh'><h1>Noir</h1>Private. Black and white. No AI.";
 
-type Msg = (u64, String, Result<Page, String>);
-
-struct Tab {
-    id: u64,
-    title: String,
-    url: String,
-    blocks: Vec<Block>,
-    bg: Option<Color32>,
-    asleep: bool,
-    loading: bool,
-    err: Option<String>,
-    back: Vec<String>,
-    fwd: Vec<String>,
+#[derive(Clone)]
+struct Waker(EventLoopProxy<()>);
+impl EventLoopWaker for Waker {
+    fn clone_box(&self) -> Box<dyn EventLoopWaker> { Box::new(self.clone()) }
+    fn wake(&self) { let _ = self.0.send_event(()); }
 }
 
-impl Tab {
-    fn new(id: u64) -> Self {
-        Tab { id, title: "New tab".into(), url: String::new(), blocks: vec![], bg: None, asleep: false, loading: false, err: None, back: vec![], fwd: vec![] }
-    }
-}
+struct Tab { view: WebView, context: Rc<OffscreenRenderingContext> }
 
 struct Noir {
-    tabs: Vec<Tab>,
-    cur: usize,
-    next_id: u64,
-    addr: String,
-    start_q: String,
-    game: bool,
-    hist: Vec<String>,
-    unlocked: bool,
-    pw: String,
-    pw_err: bool,
-    panel: u8,
-    engine: usize,
-    tx: Sender<Msg>,
-    rx: Receiver<Msg>,
+    window: Window,
+    servo: Servo,
+    screen: Rc<WindowRenderingContext>,
+    ui: RefCell<Option<WebView>>,
+    tabs: RefCell<Vec<Tab>>,
+    cur: Cell<usize>,
+    queue: RefCell<Vec<Url>>,
+    dirty: Cell<bool>,
+    mouse: Cell<(f32, f32)>,
+    in_page: Cell<bool>,
+    mods: Cell<Modifiers>,
+}
+
+impl WebViewDelegate for Noir {
+    fn notify_new_frame_ready(&self, _: WebView) { self.window.request_redraw(); }
+    fn notify_url_changed(&self, _: WebView, _: Url) { self.dirty.set(true); }
+    fn notify_page_title_changed(&self, _: WebView, _: Option<String>) { self.dirty.set(true); }
+    fn request_navigation(&self, view: WebView, request: NavigationRequest) {
+        // Only the Noir UI may send commands; websites cannot
+        let from_ui = self.ui.borrow().as_ref().map_or(false, |u| u.id() == view.id());
+        if request.url.host_str() == Some("noir.invalid") {
+            if from_ui { self.queue.borrow_mut().push(request.url.clone()); }
+            request.deny();
+        } else {
+            request.allow();
+        }
+    }
 }
 
 impl Noir {
-    fn new() -> Self {
-        let (tx, rx) = channel();
-        Noir {
-            tabs: vec![Tab::new(1)],
-            cur: 0,
-            next_id: 2,
-            addr: String::new(),
-            start_q: String::new(),
-            game: false,
-            hist: vec![],
-            unlocked: false,
-            pw: String::new(),
-            pw_err: false,
-            panel: 0,
-            engine: 0,
-            tx,
-            rx,
+    fn scale(&self) -> f32 { self.window.scale_factor() as f32 }
+    fn side(&self) -> u32 { (230.0 * self.scale()) as u32 }
+    fn top(&self) -> u32 { (56.0 * self.scale()) as u32 }
+    fn page_size(&self) -> PhysicalSize<u32> {
+        let s = self.window.inner_size();
+        PhysicalSize::new(s.width.saturating_sub(self.side()).max(1), s.height.saturating_sub(self.top()).max(1))
+    }
+
+    fn new_tab(self: &Rc<Self>) {
+        let context = Rc::new(self.screen.offscreen_context(self.page_size()));
+        let view = WebViewBuilder::new(&self.servo, context.clone())
+            .url(Url::parse(HOME).unwrap())
+            .hidpi_scale_factor(Scale::new(self.scale()))
+            .delegate(self.clone())
+            .build();
+        self.tabs.borrow_mut().push(Tab { view, context });
+        self.select(self.tabs.borrow().len() - 1);
+    }
+
+    fn select(&self, i: usize) {
+        let tabs = self.tabs.borrow();
+        let i = i.min(tabs.len() - 1);
+        self.cur.set(i);
+        for (n, t) in tabs.iter().enumerate() {
+            if n == i { t.view.show(); t.view.resize(self.page_size()); } else { t.view.hide(); }
         }
+        self.dirty.set(true);
+        self.window.request_redraw();
     }
 
-    fn load(&mut self, idx: usize, url: String, ctx: &egui::Context) {
-        let t = &mut self.tabs[idx];
-        t.url = url.clone();
-        t.loading = true;
-        t.err = None;
-        t.asleep = false;
-        let id = t.id;
-        if idx == self.cur {
-            self.addr = url.clone();
-        }
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let r = load_page(&url);
-            let _ = tx.send((id, url, r));
-            ctx.request_repaint();
-        });
-    }
+    fn page(&self) -> WebView { self.tabs.borrow()[self.cur.get()].view.clone() }
 
-    fn navigate(&mut self, url: String, ctx: &egui::Context) {
-        let c = self.cur;
-        let old = self.tabs[c].url.clone();
-        if !old.is_empty() && old != url {
-            self.tabs[c].back.push(old);
-        }
-        self.tabs[c].fwd.clear();
-        self.load(c, url, ctx);
-    }
-
-    fn go(&mut self, input: &str, ctx: &egui::Context) {
-        let url = to_url(input, self.engine);
-        self.navigate(url, ctx);
-    }
-
-    fn back(&mut self, ctx: &egui::Context) {
-        let c = self.cur;
-        if let Some(u) = self.tabs[c].back.pop() {
-            let now = self.tabs[c].url.clone();
-            if !now.is_empty() {
-                self.tabs[c].fwd.push(now);
-            }
-            self.load(c, u, ctx);
-        }
-    }
-
-    fn forward(&mut self, ctx: &egui::Context) {
-        let c = self.cur;
-        if let Some(u) = self.tabs[c].fwd.pop() {
-            let now = self.tabs[c].url.clone();
-            if !now.is_empty() {
-                self.tabs[c].back.push(now);
-            }
-            self.load(c, u, ctx);
-        }
-    }
-
-    fn reload(&mut self, ctx: &egui::Context) {
-        let c = self.cur;
-        let u = self.tabs[c].url.clone();
-        if !u.is_empty() {
-            self.load(c, u, ctx);
-        }
-    }
-
-    fn home(&mut self) {
-        let c = self.cur;
-        let t = &mut self.tabs[c];
-        t.url.clear();
-        t.blocks.clear();
-        t.title = "New tab".into();
-        t.bg = None;
-        t.err = None;
-        t.loading = false;
-        self.addr.clear();
-    }
-
-    fn sleep_others(&mut self) {
-        if !self.game {
-            return;
-        }
-        for (i, t) in self.tabs.iter_mut().enumerate() {
-            if i != self.cur && !t.url.is_empty() {
-                t.blocks = Vec::new();
-                t.asleep = true;
-            }
-        }
-    }
-
-    fn switch(&mut self, i: usize, ctx: &egui::Context) {
-        self.cur = i;
-        self.addr = self.tabs[i].url.clone();
-        if self.tabs[i].asleep {
-            let u = self.tabs[i].url.clone();
-            self.load(i, u, ctx);
-        }
-        self.sleep_others();
-    }
-
-    fn new_tab(&mut self, ctx: &egui::Context) {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.tabs.push(Tab::new(id));
-        let n = self.tabs.len() - 1;
-        self.switch(n, ctx);
-    }
-}
-
-fn short(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
-}
-impl eframe::App for Noir {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        while let Ok((id, url, r)) = self.rx.try_recv() {
-            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
-                if t.url != url {
-                    continue;
-                }
-                t.loading = false;
-                match r {
-                    Ok(p) => {
-                        t.title = if p.title.is_empty() { url.clone() } else { p.title };
-                        t.blocks = p.blocks;
-                        t.bg = p.bg;
-                        self.hist.push(url);
-                    }
-                    Err(e) => t.err = Some(e),
+    fn command(self: &Rc<Self>, url: Url) {
+        let q = url.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.into_owned()).unwrap_or_default();
+        let n: usize = q.parse().unwrap_or(0);
+        match url.path() {
+            "/new" => self.new_tab(),
+            "/tab" => self.select(n),
+            "/close" => {
+                if n < self.tabs.borrow().len() {
+                    let cur = self.cur.get();
+                    self.tabs.borrow_mut().remove(n);
+                    if self.tabs.borrow().is_empty() { self.new_tab(); }
+                    else { self.select(if n < cur { cur - 1 } else { cur }); }
                 }
             }
-        }
-
-        // ---------- sidebar ----------
-        let mut sw = None;
-        let mut cl = None;
-        let mut add = false;
-        egui::SidePanel::left("tabs")
-            .exact_width(230.0)
-            .frame(egui::Frame::none().fill(Color32::from_gray(10)).inner_margin(12.0))
-            .show(ctx, |ui| {
-                ui.label(RichText::new("Noir").size(28.0).strong());
-                ui.add_space(10.0);
-                if ui.add_sized([ui.available_width(), 32.0], egui::Button::new("+  New tab")).clicked() {
-                    add = true;
-                }
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for (i, t) in self.tabs.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            let label = format!("{}{}", if t.asleep { "zzz " } else { "" }, short(&t.title, 18));
-                            let w = (ui.available_width() - 34.0).max(40.0);
-                            if ui.add_sized([w, 28.0], egui::SelectableLabel::new(i == self.cur, label)).clicked() {
-                                sw = Some(i);
-                            }
-                            if ui.add_sized([24.0, 24.0], egui::Button::new("x").frame(false)).clicked() {
-                                cl = Some(i);
-                            }
-                        });
-                    }
-                });
-            });
-        if add {
-            self.new_tab(ctx);
-        }
-        if let Some(i) = cl {
-            self.tabs.remove(i);
-            if self.tabs.is_empty() {
-                let id = self.next_id;
-                self.next_id += 1;
-                self.tabs.push(Tab::new(id));
+            "/back" => { self.page().go_back(1); }
+            "/fwd" => { self.page().go_forward(1); }
+            "/reload" => self.page().reload(),
+            "/go" if !q.trim().is_empty() => {
+                let q = q.trim();
+                let target = if q.contains("://") { Url::parse(q) }
+                    else if q.contains('.') && !q.contains(' ') { Url::parse(&format!("https://{q}")) }
+                    else { Url::parse_with_params("https://www.google.com/search", &[("q", q)]) };
+                if let Ok(u) = target { self.page().load(u); }
             }
-            if self.cur >= self.tabs.len() {
-                self.cur = self.tabs.len() - 1;
-            } else if i < self.cur {
-                self.cur -= 1;
-            }
-            let c = self.cur;
-            self.switch(c, ctx);
+            _ => self.dirty.set(true),
         }
-        if let Some(i) = sw {
-            self.switch(i, ctx);
-        }
+    }
 
-        // ---------- toolbar ----------
-        let mut go_to: Option<String> = None;
-        let mut act = 0u8;
-        let can_b = !self.tabs[self.cur].back.is_empty();
-        let can_f = !self.tabs[self.cur].fwd.is_empty();
-        let loading = self.tabs[self.cur].loading;
-        egui::TopBottomPanel::top("bar")
-            .frame(egui::Frame::none().fill(Color32::BLACK).inner_margin(egui::Margin::symmetric(12.0, 10.0)))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(can_b, egui::Button::new("<")).clicked() {
-                        act = 1;
-                    }
-                    if ui.add_enabled(can_f, egui::Button::new(">")).clicked() {
-                        act = 2;
-                    }
-                    if ui.button("Reload").clicked() {
-                        act = 3;
-                    }
-                    if ui.button("Home").clicked() {
-                        act = 4;
-                    }
-                    let w = (ui.available_width() - 200.0).max(100.0);
-                    let hint = format!("Search {} or type a URL", ENGINES[self.engine].0);
-                    let r = ui.add_sized([w, 30.0], egui::TextEdit::singleline(&mut self.addr).hint_text(hint));
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        go_to = Some(self.addr.clone());
-                    }
-                    if loading {
-                        ui.spinner();
-                    }
-                    if ui.button("History").clicked() {
-                        self.panel = 1;
-                    }
-                    if ui.button("Settings").clicked() {
-                        self.panel = 2;
-                    }
-                });
-            });
-        match act {
-            1 => self.back(ctx),
-            2 => self.forward(ctx),
-            3 => self.reload(ctx),
-            4 => self.home(),
+    fn refresh(&self) {
+        if !self.dirty.replace(false) { return; }
+        let titles: Vec<String> = self.tabs.borrow().iter()
+            .map(|t| t.view.page_title().filter(|s| !s.is_empty()).unwrap_or_else(|| "New tab".into())).collect();
+        let url = self.page().url().map(|u| u.to_string()).filter(|u| !u.starts_with("data:")).unwrap_or_default();
+        let state = serde_json::json!({ "tabs": titles, "cur": self.cur.get(), "url": url });
+        if let Some(ui) = self.ui.borrow().as_ref() {
+            ui.evaluate_javascript(format!("window.render && render({state})"), |_| {});
+        }
+    }
+
+    fn draw(&self) {
+        let Some(ui) = self.ui.borrow().clone() else { return };
+        let _ = self.screen.make_current();
+        self.screen.prepare_for_rendering();
+        ui.paint();
+        let context = self.tabs.borrow()[self.cur.get()].context.clone();
+        let _ = context.make_current();
+        self.page().paint();
+        let _ = self.screen.make_current();
+        self.screen.prepare_for_rendering();
+        if let Some(blit) = context.render_to_parent_callback() {
+            let s = self.page_size();
+            // OpenGL counts from the bottom, so the page starts at y = 0
+            blit(&self.screen.glow_gl_api(), Rect::new(Point2D::new(self.side() as i32, 0), Size2D::new(s.width as i32, s.height as i32)));
+        }
+        self.screen.present();
+    }
+
+    // The webview under the mouse (or last clicked, for typing), plus local coordinates
+    fn target(&self) -> (WebView, DevicePoint) {
+        let (x, y) = self.mouse.get();
+        let (side, top) = (self.side() as f32, self.top() as f32);
+        if x >= side && y >= top { (self.page(), DevicePoint::new(x - side, y - top)) }
+        else { (self.ui.borrow().clone().unwrap(), DevicePoint::new(x, y)) }
+    }
+
+    fn event(&self, event: WindowEvent) {
+        match event {
+            WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
+                if let Some(ui) = self.ui.borrow().as_ref() { ui.resize(size); }
+                self.select(self.cur.get());
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.mouse.set((position.x as f32, position.y as f32));
+                let (view, p) = self.target();
+                view.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(p.into())));
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let button = match button {
+                    winit::event::MouseButton::Left => MouseButton::Left,
+                    winit::event::MouseButton::Right => MouseButton::Right,
+                    winit::event::MouseButton::Middle => MouseButton::Middle,
+                    _ => return,
+                };
+                let action = if state == ElementState::Pressed { MouseButtonAction::Down } else { MouseButtonAction::Up };
+                self.in_page.set(self.mouse.get().0 >= self.side() as f32 && self.mouse.get().1 >= self.top() as f32);
+                let (view, p) = self.target();
+                view.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(action, button, p.into())));
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (x, y, mode) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x as f64 * 76.0, y as f64 * 76.0, WheelMode::DeltaLine),
+                    MouseScrollDelta::PixelDelta(p) => (p.x, p.y, WheelMode::DeltaPixel),
+                };
+                let (view, p) = self.target();
+                view.notify_input_event(InputEvent::Wheel(WheelEvent::new(WheelDelta { x, y, z: 0.0, mode }, p.into(), self.mods.get())));
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                let s = m.state();
+                let mut out = Modifiers::empty();
+                out.set(Modifiers::SHIFT, s.shift_key());
+                out.set(Modifiers::CONTROL, s.control_key());
+                out.set(Modifiers::ALT, s.alt_key());
+                out.set(Modifiers::META, s.super_key());
+                self.mods.set(out);
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                use winit::keyboard::{Key as W, NamedKey as N};
+                let key = match &event.logical_key {
+                    W::Character(c) => Key::Character(c.to_string()),
+                    W::Named(N::Space) => Key::Character(" ".into()),
+                    W::Named(n) => match format!("{n:?}").parse::<NamedKey>() { Ok(k) => Key::Named(k), Err(_) => return },
+                    _ => return,
+                };
+                let state = if event.state == ElementState::Pressed { KeyState::Down } else { KeyState::Up };
+                let view = if self.in_page.get() { self.page() } else { self.ui.borrow().clone().unwrap() };
+                view.notify_input_event(InputEvent::Keyboard(KeyboardEvent::new(keyboard_types::KeyboardEvent {
+                    state, key, modifiers: self.mods.get(), repeat: event.repeat, ..Default::default()
+                })));
+            }
             _ => {}
         }
-
-        // ---------- status bar ----------
-        let asleep = self.tabs.iter().filter(|t| t.asleep).count();
-        let mut toggled = false;
-        egui::TopBottomPanel::bottom("status")
-            .frame(egui::Frame::none().fill(Color32::from_gray(10)).inner_margin(egui::Margin::symmetric(12.0, 6.0)))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.checkbox(&mut self.game, "Gaming mode (sleeps background tabs)").changed() {
-                        toggled = true;
-                    }
-                    ui.label(RichText::new(format!("{} asleep", asleep)).color(Color32::GRAY));
-                    ui.label(RichText::new(format!("Search: {}", ENGINES[self.engine].0)).color(Color32::GRAY));
-                });
-            });
-        if toggled {
-            self.sleep_others();
-        }
-
-        // ---------- page area ----------
-        let mut nav: Option<String> = None;
-        let mut start_go: Option<String> = None;
-        let panel_bg = self.tabs[self.cur].bg.unwrap_or(Color32::BLACK);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(panel_bg).inner_margin(16.0))
-            .show(ctx, |ui| {
-                let empty = self.tabs[self.cur].url.is_empty();
-                if empty {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(ui.available_height() * 0.28);
-                        ui.label(RichText::new("Noir").size(84.0).strong());
-                        ui.label(RichText::new("Private. Black and white. No AI.").color(Color32::GRAY));
-                        ui.add_space(20.0);
-                        let hint = format!("Search {}", ENGINES[self.engine].0);
-                        let r = ui.add_sized([480.0, 38.0], egui::TextEdit::singleline(&mut self.start_q).hint_text(hint));
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            start_go = Some(self.start_q.clone());
-                        }
-                    });
-                    return;
-                }
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.set_max_width(980.0);
-                    let t = &self.tabs[self.cur];
-                    if t.loading && t.blocks.is_empty() {
-                        ui.spinner();
-                    }
-                    if let Some(e) = &t.err {
-                        ui.label(format!("Could not load this page: {e}"));
-                    }
-                    for b in &t.blocks {
-                        draw(ui, b, panel_bg, &mut nav);
-                    }
-                });
-            });
-        if let Some(s) = start_go {
-            self.start_q.clear();
-            if !s.trim().is_empty() {
-                self.go(s.trim(), ctx);
-            }
-        }
-        if let Some(s) = go_to {
-            if !s.trim().is_empty() {
-                self.go(s.trim(), ctx);
-            }
-        }
-        if let Some(u) = nav {
-            self.navigate(u, ctx);
-        }
-
-        // ---------- History and Settings ----------
-        if self.panel != 0 {
-            let kind = self.panel;
-            let mut open = true;
-            egui::Window::new(if kind == 1 { "History" } else { "Settings" })
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    if !self.unlocked {
-                        ui.label("Enter your password (beta placeholder: noir)");
-                        let r = ui.add(egui::TextEdit::singleline(&mut self.pw).password(true));
-                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if ui.button("Unlock").clicked() || enter {
-                            self.pw_err = self.pw != "noir";
-                            self.unlocked = !self.pw_err;
-                            self.pw.clear();
-                        }
-                        if self.pw_err {
-                            ui.label("Wrong password.");
-                        }
-                    } else if kind == 1 {
-                        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                            for h in self.hist.iter().rev().take(200) {
-                                ui.label(h);
-                            }
-                        });
-                        if ui.button("Lock").clicked() {
-                            self.unlocked = false;
-                        }
-                    } else {
-                        egui::ComboBox::from_label("Search engine")
-                            .selected_text(ENGINES[self.engine].0)
-                            .show_ui(ui, |ui| {
-                                for (i, e) in ENGINES.iter().enumerate() {
-                                    ui.selectable_value(&mut self.engine, i, e.0);
-                                }
-                            });
-                        ui.label("Theme: black and white. AI features: none.");
-                        if ui.button("Lock").clicked() {
-                            self.unlocked = false;
-                        }
-                    }
-                });
-            if !open {
-                self.panel = 0;
-            }
-        }
-    }
-}
-fn lum(c: Color32) -> f32 {
-    (0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32) / 255.0
-}
-
-fn draw(ui: &mut egui::Ui, b: &Block, page_bg: Color32, nav: &mut Option<String>) {
-    if b.mt > 0.0 {
-        ui.add_space(b.mt.min(40.0));
-    }
-    match b.bg {
-        Some(bg) => {
-            egui::Frame::none().fill(bg).inner_margin(6.0).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                draw_inner(ui, b, bg, nav);
-            });
-        }
-        None => draw_inner(ui, b, page_bg, nav),
     }
 }
 
-fn draw_inner(ui: &mut egui::Ui, b: &Block, bg: Color32, nav: &mut Option<String>) {
-    let bl = lum(bg);
-    let def = if bl > 0.5 { Color32::BLACK } else { Color32::WHITE };
-    let pick = |r: &Run| match r.color {
-        Some(c) if (lum(c) - bl).abs() > 0.25 => c,
-        _ => def,
-    };
-    let has_link = b.runs.iter().any(|r| r.link.is_some());
-    if b.center && !has_link {
-        let mut job = egui::text::LayoutJob::default();
-        job.halign = egui::Align::Center;
-        job.wrap.max_width = ui.available_width();
-        for r in &b.runs {
-            job.append(
-                &r.text,
-                0.0,
-                egui::TextFormat { font_id: egui::FontId::proportional(r.size), color: pick(r), ..Default::default() },
-            );
-        }
-        ui.vertical_centered(|ui| {
-            ui.label(job);
+struct App { waker: Waker, noir: Option<Rc<Noir>> }
+
+impl ApplicationHandler<()> for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.noir.is_some() { return; }
+        let window = el.create_window(Window::default_attributes().with_title("Noir")).expect("window");
+        let size = window.inner_size();
+        let screen = Rc::new(WindowRenderingContext::new(
+            el.display_handle().expect("display"), window.window_handle().expect("handle"), size).expect("rendering"));
+        let _ = screen.make_current();
+        let servo = ServoBuilder::default().event_loop_waker(Box::new(self.waker.clone())).build();
+        servo.setup_logging();
+        let noir = Rc::new(Noir {
+            window, servo, screen, ui: Default::default(), tabs: Default::default(), cur: Cell::new(0),
+            queue: Default::default(), dirty: Cell::new(true), mouse: Cell::new((0.0, 0.0)),
+            in_page: Cell::new(false), mods: Cell::new(Modifiers::empty()),
         });
-    } else {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            for r in &b.runs {
-                let mut t = RichText::new(&r.text).size(r.size).color(pick(r));
-                if r.bold {
-                    t = t.strong();
-                }
-                match &r.link {
-                    Some(u) => {
-                        if ui.link(t).clicked() {
-                            *nav = Some(u.clone());
-                        }
-                    }
-                    None => {
-                        ui.label(t);
-                    }
-                }
-            }
-        });
+        let path = std::env::temp_dir().join("noir-ui.html");
+        std::fs::write(&path, include_str!("ui.html")).expect("write UI");
+        let ui = WebViewBuilder::new(&noir.servo, noir.screen.clone())
+            .url(Url::from_file_path(path).expect("UI path"))
+            .hidpi_scale_factor(Scale::new(noir.scale()))
+            .delegate(noir.clone())
+            .build();
+        *noir.ui.borrow_mut() = Some(ui);
+        noir.new_tab();
+        self.noir = Some(noir);
+    }
+
+    fn user_event(&mut self, _: &ActiveEventLoop, _: ()) { self.pump(); }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _: winit::window::WindowId, event: WindowEvent) {
+        if matches!(event, WindowEvent::CloseRequested) { el.exit(); return; }
+        if let Some(noir) = &self.noir { noir.event(event); }
+        self.pump();
     }
 }
 
-fn visuals() -> egui::Visuals {
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = Color32::BLACK;
-    v.window_fill = Color32::from_gray(8);
-    v.extreme_bg_color = Color32::from_gray(18);
-    v.faint_bg_color = Color32::from_gray(14);
-    v.hyperlink_color = Color32::WHITE;
-    v.selection.bg_fill = Color32::WHITE;
-    v.selection.stroke = egui::Stroke::new(1.0, Color32::BLACK);
-    let r = egui::Rounding::same(14.0);
-    v.widgets.noninteractive.rounding = r;
-    v.widgets.inactive.rounding = r;
-    v.widgets.hovered.rounding = r;
-    v.widgets.active.rounding = r;
-    v.widgets.open.rounding = r;
-    v.widgets.inactive.bg_fill = Color32::from_gray(22);
-    v.widgets.inactive.weak_bg_fill = Color32::from_gray(22);
-    v.widgets.hovered.bg_fill = Color32::from_gray(45);
-    v.widgets.hovered.weak_bg_fill = Color32::from_gray(45);
-    v
+impl App {
+    fn pump(&self) {
+        let Some(noir) = &self.noir else { return };
+        noir.servo.spin_event_loop();
+        let commands: Vec<Url> = noir.queue.borrow_mut().drain(..).collect();
+        for c in commands { noir.command(c); }
+        noir.refresh();
+    }
 }
 
-fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 720.0])
-            .with_title("Noir 0.1.0 beta"),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Noir",
-        options,
-        Box::new(|cc| {
-            cc.egui_ctx.set_visuals(visuals());
-            cc.egui_ctx.style_mut(|s| {
-                s.spacing.item_spacing = egui::vec2(8.0, 8.0);
-                s.spacing.button_padding = egui::vec2(12.0, 6.0);
-            });
-            Ok(Box::new(Noir::new()))
-        }),
-    )
+fn main() {
+    rustls::crypto::aws_lc_rs::default_provider().install_default().expect("crypto");
+    let el = EventLoop::with_user_event().build().expect("event loop");
+    let mut app = App { waker: Waker(el.create_proxy()), noir: None };
+    el.run_app(&mut app).expect("run");
 }

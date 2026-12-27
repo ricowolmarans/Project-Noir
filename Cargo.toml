@@ -2,26 +2,12 @@
 name = "noir"
 version = "0.1.0"
 edition = "2021"
-description = "Noir browser beta"
-authors = ["Rico"]
 
 [dependencies]
-eframe = "0.29"
-ureq = "2"
-html5ever = "0.27"
-markup5ever_rcdom = "0.3"
-
-[profile.release]
-lto = true
-strip = true
-
-[package.metadata.deb]
-maintainer = "Rico"
-copyright = "2026, Rico"
-section = "web"
-priority = "optional"
-depends = "$auto"
-assets = [
-  ["target/release/noir", "usr/bin/", "755"],
-  ["noir.desktop", "usr/share/applications/", "644"],
-]
+servo = "=0.9.0"
+winit = "0.30.13"
+url = "2.5"
+euclid = "0.22"
+keyboard-types = "0.8.3"
+serde_json = "1"
+rustls = { version = "0.23", features = ["aws-lc-rs"] }

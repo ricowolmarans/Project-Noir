@@ -1,34 +1,33 @@
 name: Build Noir
-on:
-  workflow_dispatch:
-  push:
-    branches: [main]
+on: workflow_dispatch
+
 jobs:
+  debian:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y curl git build-essential clang libclang-dev llvm cmake pkg-config python3 m4 nasm \
+            libfontconfig1-dev libfreetype-dev libharfbuzz-dev libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libunwind-dev libssl-dev \
+            libdbus-1-dev libudev-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with: { name: Noir-Debian, path: target/release/noir }
+
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - run: choco install llvm nasm -y --no-progress
       - run: cargo build --release
-      - name: Build installer
-        shell: pwsh
-        run: |
-          choco install innosetup -y --no-progress
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss
       - uses: actions/upload-artifact@v4
         with:
-          name: Noir-Windows-Installer
-          path: installer-out/Noir-Setup.exe
-  linux:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Linux libraries
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libx11-dev
-      - run: cargo install cargo-deb
-      - run: cargo deb
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Noir-Debian-Package
-          path: target/debian/*.deb
+          name: Noir-Windows
+          path: |
+            target/release/noir.exe
+            target/release/*.dll
