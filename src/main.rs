@@ -160,9 +160,9 @@ impl Noir {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let button = match button {
-                    winit::event::MouseButton::Left => MouseButton::Left,
-                    winit::event::MouseButton::Right => MouseButton::Right,
-                    winit::event::MouseButton::Middle => MouseButton::Middle,
+                    winit::event::MouseButton::Left => MouseButton::Primary,
+                    winit::event::MouseButton::Right => MouseButton::Secondary,
+                    winit::event::MouseButton::Middle => MouseButton::Auxiliary,
                     _ => return,
                 };
                 let action = if state == ElementState::Pressed { MouseButtonAction::Down } else { MouseButtonAction::Up };
