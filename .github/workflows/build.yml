@@ -8,15 +8,16 @@ jobs:
     steps:
       - run: |
           apt-get update
-          apt-get install -y curl git build-essential clang libclang-dev llvm cmake pkg-config python3 m4 nasm \
+          apt-get install -y curl git dpkg-dev build-essential clang libclang-dev llvm cmake pkg-config python3 m4 nasm \
             libfontconfig1-dev libfreetype-dev libharfbuzz-dev libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev \
             libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libunwind-dev libssl-dev \
             libdbus-1-dev libudev-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release
+      - run: sh packaging/deb.sh
       - uses: actions/upload-artifact@v4
-        with: { name: Noir-Debian, path: target/release/noir }
+        with: { name: Noir-Debian, path: dist/*.deb }
 
   windows:
     runs-on: windows-latest
@@ -25,9 +26,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: choco install llvm nasm -y --no-progress
       - run: cargo build --release
+      - run: choco upgrade innosetup --version=6.6.1 --allow-downgrade -y --no-progress
+      - run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss'
       - uses: actions/upload-artifact@v4
-        with:
-          name: Noir-Windows
-          path: |
-            target/release/noir.exe
-            target/release/*.dll
+        with: { name: Noir-Windows, path: dist/NoirSetup.exe }

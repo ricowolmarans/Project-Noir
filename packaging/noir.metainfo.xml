@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>noir</id>
+  <name>Noir</name>
+  <summary>Private black-and-white browser</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <description><p>No AI. Encrypted history. Tabs that sleep while you game.</p></description>
+  <launchable type="desktop-id">noir.desktop</launchable>
+</component>

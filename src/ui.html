@@ -1,28 +1,105 @@
-<!doctype html><meta charset="utf-8"><style>
-body{margin:0;background:#000;color:#eee;font:14px system-ui,sans-serif;user-select:none}
-#side{position:fixed;inset:0 auto 0 0;width:230px;box-sizing:border-box;padding:12px;background:#0a0a0a;overflow:auto}
-#bar{position:fixed;left:230px;right:0;top:0;height:56px;display:flex;gap:8px;padding:10px;box-sizing:border-box}
-button,input{background:#161616;color:#eee;border:0;border-radius:4px;padding:7px 10px}
-input{flex:1;border:1px solid #333}
-.row{display:flex;gap:4px;margin-top:4px}
-.tab{flex:1;text-align:left;overflow:hidden;white-space:nowrap}
-.on{background:#eee;color:#000}
+<!doctype html><meta charset="utf-8"><style>/*FONTS*/
+:root{--m:NM,'JetBrains Mono',monospace;--s:NS,'Instrument Serif',Georgia,serif}
+body{margin:0;background:#fff;color:#000;font-family:Inter,sans-serif;user-select:none;overflow:hidden}
+*{box-sizing:border-box}[hidden]{display:none!important}
+nav{position:fixed;top:0;bottom:0;left:0;width:232px;border-right:2px solid #000;padding:20px 16px;display:flex;flex-direction:column;gap:10px;background:#f4f4f2;overflow:auto}
+.logo{font:italic 40px var(--s)}.label{font:11px var(--m);color:#555}
+button{min-height:44px;flex-shrink:0;padding:0 16px;border:2px solid #000;border-radius:10px;background:#fff;color:#000;font:13px var(--m);text-align:left;white-space:nowrap;overflow:hidden}
+button.on{background:#000;color:#fff}
+.row{display:flex;gap:6px}.row .t{flex:1;min-width:0;text-overflow:ellipsis}.row .x{padding:0 12px}
+#bar{position:fixed;left:232px;right:0;top:0;height:73px;display:flex;gap:10px;padding:14px 20px;border-bottom:1px solid #000;background:#fff}
+input,textarea{border:2px solid #000;border-radius:10px;height:48px;padding:0 14px;font:13px var(--m);background:#fff;color:#000;width:100%}
+#addr{flex:1;min-width:0;width:auto;height:44px;border-radius:22px;padding:0 20px}
+main{position:fixed;left:232px;right:0;top:73px;bottom:0;overflow:auto;padding:48px;display:flex;flex-direction:column;gap:28px}
+h1{margin:0;font:400 72px var(--s)}p{margin:8px 0 0;font:13px var(--m);color:#555}
+.box{border:2px solid #000;border-radius:14px;box-shadow:4px 4px 0 #000;background:#fff}
+.search{flex-shrink:0;height:64px;padding:0 24px;font-size:18px}
+.cards{display:flex;gap:20px;flex-wrap:wrap}.card{padding:20px;flex:1;min-width:180px}
+.big{font:28px var(--s)}.small{font:12px var(--m);color:#555}
+.gate{margin:auto;padding:48px;width:420px;max-width:100%;display:flex;flex-direction:column;gap:18px}
+.line{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;border-bottom:1px solid #000;padding-bottom:18px}
+.banner{background:#000;color:#fff;padding:32px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:16px}.banner .big{font-size:44px}
+/* tabs on top */
+body.top nav{right:0;width:auto;bottom:auto;height:65px;flex-direction:row;padding:10px 16px;border-right:0;border-bottom:2px solid #000;align-items:center}
+body.top .logo{font-size:32px}body.top .label,body.top .grow{display:none}body.top .row{max-width:190px}
+body.top #bar{left:0;top:65px}body.top main{left:0;top:138px}
+body.hidden nav{display:none}body.hidden.reveal nav{display:flex}
+body.hidden #bar,body.hidden main{left:0}body.hidden.reveal #bar,body.hidden.reveal main{left:232px}
 </style>
-<div id="side"><h2>Noir</h2><button onclick="send('new')">+ New tab</button><div id="tabs"></div></div>
-<div id="bar"><button onclick="send('back')">&lt;</button><button onclick="send('fwd')">&gt;</button>
-<button onclick="send('reload')">Reload</button><input id="addr" placeholder="Search or type a URL"></div>
+<nav id="side"></nav><div id="bar"></div><main id="main"></main>
 <script>
-const send = (cmd, q = "") => { location.href = "https://noir.invalid/" + cmd + "?q=" + encodeURIComponent(q); };
-addr.addEventListener("keydown", e => { if (e.key === "Enter") { send("go", addr.value); addr.blur(); } });
+const send = (c, q = "", p = "") => { location.href = "https://noir.invalid/" + c + "?q=" + encodeURIComponent(q) + "&p=" + encodeURIComponent(p); };
+function h(tag, props, ...kids) { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; }
+const btn = (t, fn, cls = "") => h("button", { textContent: t, onclick: fn, className: cls });
+const field = (ph, type = "text", value = "") => h("input", { placeholder: ph, type, value, ariaLabel: ph });
+const enter = (input, fn) => { input.onkeydown = e => { if (e.key === "Enter") fn(); }; return input; };
+const head = (t, s) => h("div", {}, h("h1", { textContent: t }), h("p", { textContent: s }));
+const card = (t, d, fn) => h("div", { className: "box card", onclick: fn || null }, h("div", { className: "big", textContent: t }), h("div", { className: "small", textContent: d }));
+const line = (t, ...c) => h("div", { className: "line" }, h("div", { className: "big", textContent: t }), h("div", { className: "cards" }, ...c));
+
+const addr = enter(h("input", { id: "addr", placeholder: "search google or type a url", ariaLabel: "Search or enter address" }), () => { send("go", addr.value); addr.blur(); });
+document.getElementById("bar").append(btn("←", () => send("back")), btn("→", () => send("fwd")), btn("↻", () => send("reload")), addr);
+
+function gate(s) {
+  const pw = field("password", "password"), make = !s.haspw, go = () => send(make ? "create" : "unlock", pw.value);
+  return h("div", { className: "box gate" },
+    head(make ? "Seal it." : "Sealed.", make ? "set a password (4+). history starts after this. forget it and history is gone." : "history is encrypted. say the word."),
+    h("div", { className: "small", textContent: s.msg || "PASSWORD" }), enter(pw, go), btn(make ? "Set password →" : "Unlock →", go, "on"));
+}
+
+const panels = {
+  home(s) {
+    const hr = new Date().getHours();
+    const q = enter(field("> search the dark_"), () => send("go", q.value)); q.className = "box search";
+    const name = field("name"), url = field("url");
+    const form = h("div", { className: "cards", hidden: true }, name, url, btn("Save", () => send("addshort", name.value, url.value), "on"));
+    const cards = s.shortcuts.map((c, i) => {
+      const el = card(c[0], c[1].replace("https://", ""), () => send("go", c[1]));
+      el.oncontextmenu = e => { e.preventDefault(); send("delshort", i); };
+      return el;
+    });
+    return [head(hr < 12 ? "Good morning." : hr < 18 ? "Good afternoon." : "Good evening.", "nothing here is watching you. except you."),
+      q, h("div", { className: "cards" }, ...cards, card("+", "add shortcut", () => { form.hidden = false; })), form];
+  },
+  history(s) {
+    if (!s.unlocked) return [gate(s)];
+    return [head("History", "newest first. locks when you leave."),
+      ...s.history.map(([when, url]) => line(new Date(when * 1000).toLocaleString(), btn(url.slice(0, 70), () => send("go", url)))),
+      h("div", { className: "cards" }, btn("Erase all history", () => send("clear")))];
+  },
+  settings(s) {
+    if (s.haspw && !s.unlocked) return [gate(s)];
+    const tab = (t, v) => btn(t, () => send("tabs", v), s.layout === v ? "on" : "");
+    const old = field("current", "password"), nw = field("new (4+)", "password"), games = field("game process names, comma separated", "text", s.games);
+    games.onchange = () => send("games", games.value);
+    return [head("Settings", s.msg || "make it yours."),
+      line("Tab position", tab("Vertical", "vertical"), tab("Top", "top"), tab("Hidden", "hidden")),
+      line("Search engine", btn("Google", null, "on")),
+      line("History password", ...(s.haspw ? [old, nw, btn("Change", () => send("change", old.value, nw.value))] : [btn("Set", () => send("panel", "history"))])),
+      line("Gaming mode auto-start", btn("On", () => send("auto", "1"), s.auto ? "on" : ""), btn("Off", () => send("auto", "0"), s.auto ? "" : "on")),
+      line("Games to watch", games)];
+  },
+  gaming(s) {
+    return [head(s.gaming ? "Lights out." : "Lights on.", "tabs sleep. your game gets the memory."),
+      h("div", { className: "box banner" }, h("div", { className: "big", textContent: "Gaming mode is " + (s.gaming ? "on" : "off") }),
+        btn(s.gaming ? "Wake everything" : "Turn on", () => send("gaming"))),
+      h("div", { className: "cards" }, card("Sleep tabs", "all background tabs"), card("Auto-start", s.auto ? "when a game launches" : "off"), card("Hotkey", "Ctrl+Shift+G"))];
+  }
+};
+
+let last = "";
 function render(s) {
+  document.body.className = s.layout + (s.reveal ? " reveal" : "");
   if (document.activeElement !== addr) addr.value = s.url;
-  tabs.replaceChildren(...s.tabs.map((title, i) => {
-    const row = document.createElement("div"); row.className = "row";
-    const t = document.createElement("button"); t.textContent = title; t.className = "tab" + (i === s.cur ? " on" : "");
-    t.onclick = () => send("tab", i);
-    const x = document.createElement("button"); x.textContent = "x"; x.onclick = () => send("close", i);
-    row.append(t, x); return row;
-  }));
+  const nav = (t, v) => btn(t, () => send("panel", v), s.panel === v ? "on" : "");
+  side.replaceChildren(h("div", { className: "logo", textContent: "Noir" }), h("div", { className: "label", textContent: "// TABS" }),
+    ...s.tabs.map((t, i) => h("div", { className: "row" },
+      btn((t.asleep ? "z · " : "") + t.title, () => send("tab", i), "t" + (i === s.cur && (s.panel === "web" || s.panel === "home") ? " on" : "")),
+      h("button", { textContent: "×", className: "x", ariaLabel: "Close tab", onclick: () => send("close", i) }))),
+    nav(s.unlocked ? "History" : "History · locked", "history"), nav("Settings", "settings"), nav("Gaming mode", "gaming"),
+    h("div", { className: "grow", style: "flex:1" }), btn("+ new tab  Ctrl+T", () => send("new")));
+  const key = JSON.stringify([s.panel, s.cur, s.unlocked, s.haspw, s.msg, s.history, s.shortcuts, s.layout, s.auto, s.games, s.gaming]);
+  if (key !== last) { last = key; main.replaceChildren(...(panels[s.panel] ? panels[s.panel](s) : [])); }
 }
 send("ready");
 </script>
